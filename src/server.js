@@ -1799,14 +1799,173 @@ app.use(async (req, res) => {
   return proxy.web(req, res, { target: GATEWAY_TARGET });
 });
 
+// ---------------------------------------------------------------------------
+// Auto-configuration from environment variables
+// ---------------------------------------------------------------------------
+// Maps env var names to the corresponding openclaw onboard --auth-choice value
+// and the CLI flag used to pass the secret.
+const ENV_PROVIDER_MAP = [
+  { env: "ANTHROPIC_API_KEY",    authChoice: "apiKey",              flag: "--anthropic-api-key" },
+  { env: "OPENAI_API_KEY",       authChoice: "openai-api-key",      flag: "--openai-api-key" },
+  { env: "GEMINI_API_KEY",       authChoice: "gemini-api-key",      flag: "--gemini-api-key" },
+  { env: "GOOGLE_API_KEY",       authChoice: "gemini-api-key",      flag: "--gemini-api-key" },
+  { env: "DEEPSEEK_API_KEY",     authChoice: "deepseek-api-key",    flag: "--deepseek-api-key" },
+  { env: "OPENROUTER_API_KEY",   authChoice: "openrouter-api-key",  flag: "--openrouter-api-key" },
+  { env: "XAI_API_KEY",          authChoice: "xai-api-key",         flag: "--xai-api-key" },
+  { env: "MISTRAL_API_KEY",      authChoice: "mistral-api-key",     flag: "--mistral-api-key" },
+  { env: "TOGETHER_API_KEY",     authChoice: "together-api-key",    flag: "--together-api-key" },
+  { env: "HUGGINGFACE_API_KEY",  authChoice: "huggingface-api-key", flag: "--huggingface-api-key" },
+  { env: "MOONSHOT_API_KEY",     authChoice: "moonshot-api-key",    flag: "--moonshot-api-key" },
+  { env: "VENICE_API_KEY",       authChoice: "venice-api-key",      flag: "--venice-api-key" },
+  { env: "LITELLM_API_KEY",      authChoice: "litellm-api-key",     flag: "--litellm-api-key" },
+];
+
+// Detect the first provider whose env var is set and non-empty.
+function detectEnvProvider() {
+  for (const entry of ENV_PROVIDER_MAP) {
+    const val = process.env[entry.env]?.trim();
+    if (val) return { ...entry, secret: val };
+  }
+  return null;
+}
+
+/**
+ * Auto-configure OpenClaw from environment variables at startup.
+ *
+ * - If not yet configured AND a provider API key env var is set:
+ *   runs `openclaw onboard --non-interactive` with the detected credentials,
+ *   then applies gateway/channel/model settings — exactly as the web wizard does.
+ *
+ * - If already configured AND env vars are present:
+ *   updates channel config and model from env vars so redeploys pick up
+ *   changes without requiring manual re-setup.
+ *
+ * Returns true if the gateway should be started after this call.
+ */
+async function autoConfigureFromEnv() {
+  const provider = detectEnvProvider();
+  const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ||
+                        process.env.TELEGRAM_TOKEN?.trim();
+  const discordToken  = process.env.DISCORD_BOT_TOKEN?.trim() ||
+                        process.env.DISCORD_TOKEN?.trim();
+  const slackBotToken = process.env.SLACK_BOT_TOKEN?.trim();
+  const slackAppToken = process.env.SLACK_APP_TOKEN?.trim();
+  const model         = process.env.OPENCLAW_AGENT_MODEL?.trim();
+
+  const hasAnything = provider || telegramToken || discordToken || slackBotToken || model;
+  if (!hasAnything) return;
+
+  // ── Case 1: not yet configured → run full onboarding ──────────────────────
+  if (!isConfigured()) {
+    if (!provider) {
+      log.info("auto-config", "No provider API key env var found; skipping auto-onboarding. Complete setup at /setup.");
+      return;
+    }
+
+    log.info("auto-config", `Auto-onboarding with provider=${provider.authChoice} (from ${provider.env})`);
+
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+
+    const onboardArgs = [
+      "onboard",
+      "--accept-risk",
+      "--no-install-daemon",
+      "--skip-health",
+      "--workspace", WORKSPACE_DIR,
+      "--gateway-bind", "loopback",
+      "--gateway-port", String(INTERNAL_GATEWAY_PORT),
+      "--gateway-auth", "token",
+      "--gateway-token", OPENCLAW_GATEWAY_TOKEN,
+      "--flow", "quickstart",
+      "--non-interactive",
+      "--json",
+      "--auth-choice", provider.authChoice,
+      provider.flag, provider.secret,
+    ];
+
+    const onboard = await runCmd(OPENCLAW_NODE, clawArgs(onboardArgs));
+    log.info("auto-config", `onboard exit=${onboard.code} configured=${isConfigured()}`);
+    if (onboard.output) log.info("auto-config", onboard.output.slice(0, 2000));
+
+    if (!isConfigured()) {
+      log.warn("auto-config", "Onboarding did not produce a config file. Check the output above.");
+      return;
+    }
+
+    // Apply mandatory gateway settings (same as /setup/api/run does).
+    await runCmd(OPENCLAW_NODE, clawArgs(["config", "set", "gateway.controlUi.allowInsecureAuth", "true"]));
+    await runCmd(OPENCLAW_NODE, clawArgs(["config", "set", "gateway.auth.token", OPENCLAW_GATEWAY_TOKEN]));
+    await runCmd(OPENCLAW_NODE, clawArgs(["config", "set", "--json", "gateway.trustedProxies", '["127.0.0.1"]']));
+    log.info("auto-config", "Gateway settings applied.");
+  } else {
+    log.info("auto-config", "Already configured — updating settings from env vars.");
+  }
+
+  // ── Case 2 (and continuation of Case 1): apply model + channel settings ───
+  if (model) {
+    log.info("auto-config", `Setting model to ${model}`);
+    const r = await runCmd(OPENCLAW_NODE, clawArgs(["models", "set", model]));
+    log.info("auto-config", `models set exit=${r.code}`);
+  }
+
+  async function applyChannelConfig(name, cfgObj) {
+    const r = await runCmd(
+      OPENCLAW_NODE,
+      clawArgs(["config", "set", "--json", `channels.${name}`, JSON.stringify(cfgObj)]),
+    );
+    log.info("auto-config", `channels.${name} config set exit=${r.code}`);
+  }
+
+  if (telegramToken) {
+    log.info("auto-config", "Configuring Telegram channel from env var.");
+    await applyChannelConfig("telegram", {
+      enabled: true,
+      dmPolicy: "pairing",
+      botToken: telegramToken,
+      groupPolicy: "open",
+      streaming: { mode: "partial" },
+    });
+  }
+
+  if (discordToken) {
+    log.info("auto-config", "Configuring Discord channel from env var.");
+    await applyChannelConfig("discord", {
+      enabled: true,
+      token: discordToken,
+      groupPolicy: "open",
+      dm: { policy: "pairing" },
+    });
+  }
+
+  if (slackBotToken || slackAppToken) {
+    log.info("auto-config", "Configuring Slack channel from env var.");
+    await applyChannelConfig("slack", {
+      enabled: true,
+      botToken: slackBotToken || undefined,
+      appToken: slackAppToken || undefined,
+    });
+  }
+
+  log.info("auto-config", "Auto-configuration from env vars complete.");
+}
+
 const server = app.listen(PORT, () => {
   log.info("wrapper", `listening on port ${PORT}`);
   log.info("wrapper", `setup wizard: http://localhost:${PORT}/setup`);
   log.info("wrapper", `configured: ${isConfigured()}`);
   void probeDeviceBootstrapSdk();
 
-  if (isConfigured()) {
-    (async () => {
+  (async () => {
+    // Auto-configure from env vars before starting the gateway.
+    // This runs on every boot so env var changes are picked up on redeploy.
+    try {
+      await autoConfigureFromEnv();
+    } catch (err) {
+      log.warn("auto-config", `auto-configuration failed: ${err.message}`);
+    }
+
+    if (isConfigured()) {
       try {
         log.info("wrapper", "running openclaw doctor --fix...");
         const dr = await runCmd(OPENCLAW_NODE, clawArgs(["doctor", "--fix"]));
@@ -1816,10 +1975,10 @@ const server = app.listen(PORT, () => {
         log.warn("wrapper", `doctor --fix failed: ${err.message}`);
       }
       await ensureGatewayRunning();
-    })().catch((err) => {
-      log.error("wrapper", `failed to start gateway at boot: ${err.message}`);
-    });
-  }
+    }
+  })().catch((err) => {
+    log.error("wrapper", `failed to start gateway at boot: ${err.message}`);
+  });
 });
 
 server.on("upgrade", async (req, socket, head) => {
