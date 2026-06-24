@@ -91,6 +91,33 @@ open http://localhost:8080/setup  # password: test
 - `INTERNAL_GATEWAY_PORT` — gateway internal port (default 18789)
 - `OPENCLAW_ENTRY` — path to `entry.js` (default `/usr/local/lib/node_modules/openclaw/dist/entry.js`)
 
+**Auto-configuration (env-driven setup — no web wizard needed):**
+
+Set any of the following to have OpenClaw configure itself automatically at every boot:
+
+| Variable | Provider |
+|---|---|
+| `ANTHROPIC_API_KEY` | Anthropic (Claude) |
+| `OPENAI_API_KEY` | OpenAI |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Google Gemini |
+| `DEEPSEEK_API_KEY` | DeepSeek |
+| `OPENROUTER_API_KEY` | OpenRouter |
+| `XAI_API_KEY` | xAI (Grok) |
+| `MISTRAL_API_KEY` | Mistral AI |
+| `TOGETHER_API_KEY` | Together AI |
+| `HUGGINGFACE_API_KEY` | Hugging Face |
+| `MOONSHOT_API_KEY` | Moonshot AI |
+| `VENICE_API_KEY` | Venice AI |
+| `LITELLM_API_KEY` | LiteLLM |
+
+Channel tokens (applied on every boot if set):
+- `TELEGRAM_BOT_TOKEN` / `TELEGRAM_TOKEN` — Telegram bot
+- `DISCORD_BOT_TOKEN` / `DISCORD_TOKEN` — Discord bot
+- `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` — Slack app
+
+Model override:
+- `OPENCLAW_AGENT_MODEL` — model identifier passed to `openclaw models set`
+
 ### Authentication Flow
 
 The wrapper manages a **two-layer auth scheme**:
@@ -189,10 +216,11 @@ This avoids repeatedly reading large files and provides instant context about th
 ## Quirks & Gotchas
 
 1. **Gateway token must be stable across redeploys** → persisted to volume if not in env
-2. **Channels are written via `config set --json`, not `channels add`** → avoids CLI version incompatibilities
-3. **Gateway readiness check polls multiple endpoints** (`/openclaw`, `/`, `/health`) → some builds only expose certain routes (src/server.js:92)
-4. **Discord bots require MESSAGE CONTENT INTENT** → document this in setup wizard (src/server.js:295-298)
-5. **Gateway spawn inherits stdio** → logs appear in wrapper output (src/server.js:134)
-6. **WebSocket auth requires proxy event handlers** → Direct `req.headers` modification doesn't work for WebSocket upgrades with http-proxy; must use `proxyReqWs` event (src/server.js:741) to reliably inject Authorization header
-7. **Control UI requires allowInsecureAuth to bypass pairing** → Set `gateway.controlUi.allowInsecureAuth=true` during onboarding to prevent "disconnected (1008): pairing required" errors (GitHub issue #2284). Wrapper already handles bearer token auth, so device pairing is unnecessary.
-8. **Config Editor (`/setup/config`) writes `openclaw.json` directly** → unlike onboarding (which uses `openclaw config set --json`), the editor parses+validates JSON, makes a `.bak-<timestamp>` copy, then `fs.writeFileSync`s the new contents and calls `restartGateway()`. This is intentional: it's an operator-targeted advanced tool, so direct writes are simpler and let users fix arbitrarily-broken config without depending on the CLI.
+2. **Auto-config runs on every boot** → `autoConfigureFromEnv()` is called before `ensureGatewayRunning()` in the `app.listen` callback. On first boot it runs full onboarding; on subsequent boots it re-applies model + channel settings from env vars (idempotent). If no relevant env vars are set, it exits immediately with no side effects.
+3. **Channels are written via `config set --json`, not `channels add`** → avoids CLI version incompatibilities
+4. **Gateway readiness check polls multiple endpoints** (`/openclaw`, `/`, `/health`) → some builds only expose certain routes (src/server.js:92)
+5. **Discord bots require MESSAGE CONTENT INTENT** → document this in setup wizard (src/server.js:295-298)
+6. **Gateway spawn inherits stdio** → logs appear in wrapper output (src/server.js:134)
+7. **WebSocket auth requires proxy event handlers** → Direct `req.headers` modification doesn't work for WebSocket upgrades with http-proxy; must use `proxyReqWs` event (src/server.js:741) to reliably inject Authorization header
+8. **Control UI requires allowInsecureAuth to bypass pairing** → Set `gateway.controlUi.allowInsecureAuth=true` during onboarding to prevent "disconnected (1008): pairing required" errors (GitHub issue #2284). Wrapper already handles bearer token auth, so device pairing is unnecessary.
+9. **Config Editor (`/setup/config`) writes `openclaw.json` directly** → unlike onboarding (which uses `openclaw config set --json`), the editor parses+validates JSON, makes a `.bak-<timestamp>` copy, then `fs.writeFileSync`s the new contents and calls `restartGateway()`. This is intentional: it's an operator-targeted advanced tool, so direct writes are simpler and let users fix arbitrarily-broken config without depending on the CLI.
